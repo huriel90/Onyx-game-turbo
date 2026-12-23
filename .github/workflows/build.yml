@@ -1,0 +1,565 @@
+name: Gerar APK debug
+
+on:
+  workflow_dispatch:
+    inputs:
+      nome:
+        description: "Nome do app"
+        default: "Onyx Nexus"
+        required: true
+      pacote:
+        description: "ID do pacote (minusculas, com pontos)"
+        default: "com.onyx.nexus"
+        required: true
+      cor:
+        description: "Cor principal (6 digitos hex)"
+        default: "7B2FF7"
+        required: true
+      ref:
+        description: "Branch ou tag do PPSSPP"
+        default: "master"
+        required: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Baixar PPSSPP
+        uses: actions/checkout@v4
+        with:
+          repository: hrydgard/ppsspp
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Instalar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Personalizar nome e pacote
+        env:
+          NOME: ${{ inputs.nome }}
+          PACOTE: ${{ inputs.pacote }}
+        run: |
+          python3 <<'PY'
+          import os, re, pathlib
+          from xml.sax.saxutils import escape
+
+          nome = escape(os.environ["NOME"], {'"': "&quot;"})
+          pacote = os.environ["PACOTE"]
+          if not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+", pacote):
+              raise SystemExit("ID do pacote invalido")
+
+          total = 0
+          for arq in pathlib.Path("android").glob("build.gradle*"):
+              txt = arq.read_text()
+              txt, n = re.subn(r"""(applicationId\s*=?\s*)(['"])org\.ppsspp\.ppsspp\2""",
+                               lambda m: m[1] + m[2] + pacote + m[2], txt)
+              arq.write_text(txt)
+              total += n
+          if not total:
+              raise SystemExit("applicationId nao encontrado: o PPSSPP mudou")
+
+          total = 0
+          for arq in pathlib.Path("android").rglob("AndroidManifest.xml"):
+              txt = arq.read_text()
+              total += txt.count('android:label="@string/app_name"')
+              arq.write_text(txt.replace('android:label="@string/app_name"',
+                                         f'android:label="{nome}"'))
+          if not total:
+              print("::warning::Nome do app nao foi alterado")
+          PY
+
+      - name: Mudar icone e cores
+        env:
+          COR: ${{ inputs.cor }}
+        run: |
+          python3 <<'PY'
+          import os, re, pathlib
+          cor = os.environ["COR"].lstrip("#").upper()
+          if not re.fullmatch(r"[0-9A-F]{6}", cor):
+              raise SystemExit("Cor invalida")
+
+          # icone proprio: botao de play na sua cor
+          res = pathlib.Path("android/normal/res/drawable")
+          res.mkdir(parents=True, exist_ok=True)
+          (res / "meu_icone.xml").write_text(
+              '<vector xmlns:android="http://schemas.android.com/apk/res/android" '
+              'android:width="108dp" android:height="108dp" '
+              'android:viewportWidth="108" android:viewportHeight="108">'
+              f'<path android:fillColor="#{cor}" android:pathData="M0,0h108v108h-108z"/>'
+              '<path android:fillColor="#FFFFFF" android:pathData="M40,30L80,54L40,78z"/>'
+              '</vector>')
+          total = 0
+          for arq in pathlib.Path("android").rglob("AndroidManifest.xml"):
+              txt, n = re.subn(r'android:(icon|roundIcon)="[^"]*"',
+                               r'android:\1="@drawable/meu_icone"', arq.read_text())
+              arq.write_text(txt)
+              total += n
+          if not total:
+              print("::warning::Icone nao foi alterado")
+
+          # cores do tema padrao
+          claro = "".join(f"{int(cor[i:i+2], 16) * 35 // 100 + 166:02X}" for i in (0, 2, 4))
+          novas = {"BackgroundColor": "#090614FF", "ScrollbarColor": f"#{cor}FF",
+                   "PopupSliderColor": "#FFFFFFFF", "PopupSliderFocusedColor": f"#{claro}FF"}
+          estilos = {"Item": ("FFFFFFFF", "1B1433D9"), "ItemFocused": ("FFFFFFFF", cor + "FF"),
+                     "ItemDown": ("FFFFFFFF", cor + "AA"), "ItemDisabled": ("FFFFFF60", "120E2280"),
+                     "Header": (claro + "FF", "00000000"), "Info": ("FFFFFFFF", "00000000"),
+                     "Popup": ("FFFFFFFF", "140F29FA"), "PopupTitle": (claro + "FF", "00000000"),
+                     "PopupHeader": (claro + "FF", "00000000"),
+                     "CollapsibleHeader": (claro + "FF", cor + "44"), "Tooltip": ("FFFFFFFF", "140F29E6")}
+          for nome, (fg, bg) in estilos.items():
+              novas[nome + "StyleFg"] = "#" + fg
+              novas[nome + "StyleBg"] = "#" + bg
+          arq = pathlib.Path("assets/themes/defaultthemes.ini")
+          saida, faltam, dentro, achou = [], dict(novas), False, False
+          for linha in arq.read_text().splitlines():
+              t = linha.strip()
+              if t.startswith("["):
+                  if dentro:
+                      saida += [f'{k} = "{v}"' for k, v in faltam.items()]
+                  dentro = t == "[Default]"
+                  achou = achou or dentro
+              chave = t.split("=")[0].strip()
+              if dentro and chave in novas:
+                  linha = f'{chave} = "{novas[chave]}"'
+                  faltam.pop(chave, None)
+              saida.append(linha)
+          if dentro:
+              saida += [f'{k} = "{v}"' for k, v in faltam.items()]
+          if not achou:
+              print("::warning::Tema Default nao encontrado, cores mantidas")
+          arq.write_text("\n".join(saida) + "\n")
+          PY
+
+      - name: Tela inicial e perfis
+        env:
+          COR: ${{ inputs.cor }}
+        run: |
+          mkdir -p android/src/org/onyx/nexus
+          cat > android/src/org/onyx/nexus/HomeActivity.java <<'JAVA'
+          package org.onyx.nexus;
+
+          import android.app.*;
+          import android.content.*;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.provider.DocumentsContract;
+          import android.graphics.*;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.view.*;
+          import android.widget.*;
+          import org.json.*;
+
+          public class HomeActivity extends Activity {
+              static final int PICK = 1;
+              static final int PASTA = 2;
+              boolean abrindo, navegando, ajustando, carregando;
+              Runnable pendente;
+              java.util.ArrayList<String> caminho = new java.util.ArrayList<>();
+              static final String MOTOR = "org.ppsspp.ppsspp.PpssppActivity";
+              static final int COR = Color.parseColor("#@COR@");
+              SharedPreferences prefs;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("onyx", MODE_PRIVATE);
+                  if (b == null && animar()) {
+                      abrindo = true;
+                      Cena a = new Cena(this, null, 6f);
+                      setContentView(a);
+                      pendente = () -> { abrindo = false; desenhar(); };
+                      a.setOnClickListener(v -> { a.removeCallbacks(pendente); pendente.run(); });
+                      a.postDelayed(pendente, 6000);
+                  }
+              }
+
+              boolean animar() { return prefs.getBoolean("anim", true); }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  if (abrindo || carregando) return;
+                  if (ajustando) { ajustes(); return; }
+                  if (navegando) navegar(); else desenhar();
+              }
+
+              @Override public void onBackPressed() {
+                  if (carregando) {
+                      getWindow().getDecorView().removeCallbacks(pendente);
+                      carregando = false;
+                      if (navegando) navegar(); else desenhar();
+                      return;
+                  }
+                  if (ajustando) { ajustando = false; desenhar(); return; }
+                  if (!navegando) { super.onBackPressed(); return; }
+                  if (caminho.size() > 1) { caminho.remove(caminho.size() - 1); navegar(); }
+                  else { navegando = false; desenhar(); }
+              }
+
+              String perfil() { return prefs.getString("atual", "Jogador 1"); }
+
+              JSONArray lista(String chave, String padrao) {
+                  try { return new JSONArray(prefs.getString(chave, padrao)); }
+                  catch (JSONException e) { return new JSONArray(); }
+              }
+              JSONArray perfis() { return lista("perfis", "[\"Jogador 1\"]"); }
+              JSONArray jogos() { return lista("jogos_" + perfil(), "[]"); }
+
+              int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+              TextView bloco(String texto, int cor, int larg, View.OnClickListener acao) {
+                  TextView t = new TextView(this);
+                  t.setText(texto);
+                  t.setTextColor(Color.WHITE);
+                  t.setTextSize(16);
+                  t.setMaxLines(3);
+                  t.setGravity(Gravity.BOTTOM);
+                  t.setPadding(dp(12), dp(12), dp(12), dp(12));
+                  GradientDrawable g = new GradientDrawable();
+                  g.setOrientation(GradientDrawable.Orientation.TL_BR);
+                  g.setColors(new int[] { cor, 0xEE120E22 });
+                  g.setStroke(dp(1), COR);
+                  g.setCornerRadius(dp(14));
+                  t.setBackground(g);
+                  t.setFocusable(true);
+                  t.setOnClickListener(acao);
+                  t.setOnFocusChangeListener((v, f) -> {
+                      v.setScaleX(f ? 1.08f : 1f);
+                      v.setScaleY(f ? 1.08f : 1f);
+                  });
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(larg), dp(140));
+                  p.setMargins(dp(6), dp(10), dp(6), dp(10));
+                  t.setLayoutParams(p);
+                  return t;
+              }
+
+              void mostrar(View conteudo) {
+                  FrameLayout f = new FrameLayout(this);
+                  f.addView(new Fundo(this, animar()));
+                  ScrollView s = new ScrollView(this);
+                  s.addView(conteudo);
+                  f.addView(s);
+                  setContentView(f);
+              }
+
+              TextView texto(String s, int tam, int cor) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(tam);
+                  t.setTextColor(cor);
+                  t.setPadding(0, dp(6), 0, dp(6));
+                  return t;
+              }
+
+              void desenhar() {
+                  LinearLayout tela = new LinearLayout(this);
+                  tela.setOrientation(LinearLayout.VERTICAL);
+                  tela.setPadding(dp(24), dp(16), dp(24), dp(16));
+                  TextView topo = texto("ONYX NEXUS", 30, Color.WHITE);
+                  topo.setTypeface(Typeface.DEFAULT_BOLD);
+                  topo.setLetterSpacing(.2f);
+                  topo.setShadowLayer(24, 0, 0, COR);
+                  tela.addView(topo);
+                  tela.addView(texto("Olá, " + perfil() + "  •  By Dev Huriel", 13, Color.LTGRAY));
+                  int escuro = Color.parseColor("#AA2A1F55");
+                  LinearLayout menu = new LinearLayout(this);
+                  menu.addView(bloco("📁\nArquivos", COR, 180, v -> abrirArquivos()));
+                  menu.addView(bloco("➕\nAdicionar jogo", escuro, 150, v -> escolher()));
+                  menu.addView(bloco("⚙️\nAjustes", escuro, 150, v -> ajustes()));
+                  menu.addView(bloco("👤\n" + perfil(), escuro, 150, v -> trocarPerfil()));
+                  tela.addView(rolagem(menu));
+                  JSONArray jogos = jogos();
+                  tela.addView(texto(jogos.length() == 0 ? "Nenhum jogo ainda. Abra Arquivos e escolha a sua pasta."
+                          : "Meus jogos (segure para remover)", 14, Color.LTGRAY));
+                  LinearLayout fila = new LinearLayout(this);
+                  for (int i = 0; i < jogos.length(); i++) {
+                      JSONObject j = jogos.optJSONObject(i);
+                      if (j == null) continue;
+                      final int pos = i;
+                      TextView t = bloco("💿\n" + j.optString("nome"), escuro, 170,
+                              v -> jogar(j.optString("nome"), j.optString("uri")));
+                      t.setOnLongClickListener(v -> {
+                          JSONArray a = jogos();
+                          a.remove(pos);
+                          prefs.edit().putString("jogos_" + perfil(), a.toString()).apply();
+                          desenhar();
+                          return true;
+                      });
+                      fila.addView(t);
+                  }
+                  tela.addView(rolagem(fila));
+                  mostrar(tela);
+                  if (animar()) { entrar(menu); entrar(fila); }
+              }
+
+              void ajustes() {
+                  ajustando = true;
+                  LinearLayout tela = new LinearLayout(this);
+                  tela.setOrientation(LinearLayout.VERTICAL);
+                  tela.setPadding(dp(24), dp(16), dp(24), dp(16));
+                  tela.addView(linha("← Voltar", v -> onBackPressed()));
+                  tela.addView(linha("🎮 Botões, gráficos, áudio e motor\nNo menu que abrir, toque em Configurações:"
+                          + " Controles (editar posição e tamanho), Gráficos e Sistema",
+                          v -> startActivity(new Intent().setClassName(this, MOTOR))));
+                  tela.addView(linha("📁 Trocar pasta de jogos", v -> pedirPasta()));
+                  tela.addView(linha("✨ Animações: " + (animar() ? "LIGADAS" : "DESLIGADAS"), v -> {
+                      prefs.edit().putBoolean("anim", !animar()).apply();
+                      ajustes();
+                  }));
+                  mostrar(tela);
+              }
+              void entrar(ViewGroup g) {
+                  for (int i = 0; i < g.getChildCount(); i++) {
+                      View v = g.getChildAt(i);
+                      v.setAlpha(0f);
+                      v.setTranslationX(dp(80));
+                      v.animate().alpha(1f).translationX(0).setStartDelay(i * 90L).setDuration(350).start();
+                  }
+              }
+
+              void abrirArquivos() {
+                  String raiz = prefs.getString("pasta", null);
+                  if (raiz == null) { pedirPasta(); return; }
+                  caminho.clear();
+                  caminho.add(DocumentsContract.getTreeDocumentId(Uri.parse(raiz)));
+                  navegando = true;
+                  navegar();
+              }
+
+              void pedirPasta() {
+                  startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PASTA);
+              }
+
+              TextView linha(String texto, View.OnClickListener acao) {
+                  TextView t = bloco(texto, Color.parseColor("#1C1830"), 100, acao);
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+                  p.setMargins(0, dp(4), 0, dp(4));
+                  t.setLayoutParams(p);
+                  t.setOnFocusChangeListener(null);
+                  t.setMaxLines(8);
+                  return t;
+              }
+
+              void navegar() {
+                  LinearLayout tela = new LinearLayout(this);
+                  tela.setOrientation(LinearLayout.VERTICAL);
+                  tela.setPadding(dp(24), dp(16), dp(24), dp(16));
+                  tela.addView(linha("← Voltar", v -> onBackPressed()));
+                  tela.addView(linha("Trocar pasta de jogos", v -> pedirPasta()));
+                  Uri raiz = Uri.parse(prefs.getString("pasta", ""));
+                  Uri filhos = DocumentsContract.buildChildDocumentsUriUsingTree(raiz, caminho.get(caminho.size() - 1));
+                  String[] cols = { DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                          DocumentsContract.Document.COLUMN_MIME_TYPE };
+                  try (Cursor c = getContentResolver().query(filhos, cols, null, null, null)) {
+                      while (c != null && c.moveToNext()) {
+                          String id = c.getString(0);
+                          String nome = c.getString(1);
+                          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) {
+                              tela.addView(linha("📁 " + nome, v -> { caminho.add(id); navegar(); }));
+                          } else if (nome.toLowerCase().matches(".*\\.(iso|cso|chd|pbp)")) {
+                              Uri u = DocumentsContract.buildDocumentUriUsingTree(raiz, id);
+                              tela.addView(linha("🎮 " + nome, v -> { salvar(nome, u); jogar(nome, u.toString()); }));
+                          }
+                      }
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Não consegui ler a pasta. Escolha de novo.", Toast.LENGTH_LONG).show();
+                  }
+                  mostrar(tela);
+              }
+
+              void salvar(String nome, Uri uri) {
+                  try {
+                      JSONArray a = jogos();
+                      for (int i = 0; i < a.length(); i++)
+                          if (uri.toString().equals(a.getJSONObject(i).optString("uri"))) return;
+                      a.put(new JSONObject().put("nome", nome).put("uri", uri.toString()));
+                      prefs.edit().putString("jogos_" + perfil(), a.toString()).apply();
+                  } catch (JSONException e) {
+                      Toast.makeText(this, "Falha ao salvar", Toast.LENGTH_SHORT).show();
+                  }
+              }
+
+              View rolagem(View v) {
+                  HorizontalScrollView h = new HorizontalScrollView(this);
+                  h.addView(v);
+                  return h;
+              }
+
+              void escolher() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  startActivityForResult(i, PICK);
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (res != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri uri = data.getData();
+                  if (req == PASTA) {
+                      getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      prefs.edit().putString("pasta", uri.toString()).apply();
+                      abrirArquivos();
+                      return;
+                  }
+                  if (req != PICK) return;
+                  String nome = "Jogo";
+                  try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                      if (c != null && c.moveToFirst()) {
+                          int col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (col >= 0) nome = c.getString(col);
+                      }
+                  }
+                  if (!nome.toLowerCase().matches(".*\\.(iso|cso|chd|pbp)")) {
+                      Toast.makeText(this, "Escolha um ISO, CSO, CHD ou PBP", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                  salvar(nome, uri);
+                  desenhar();
+              }
+
+              void jogar(String uri) {
+                  Intent i = new Intent(Intent.ACTION_VIEW);
+                  i.setClassName(this, MOTOR);
+                  i.setData(Uri.parse(uri));
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                  startActivity(i);
+              }
+
+              void trocarPerfil() {
+                  JSONArray a = perfis();
+                  String[] itens = new String[a.length() + 1];
+                  for (int i = 0; i < a.length(); i++) itens[i] = a.optString(i);
+                  itens[a.length()] = "+ Novo perfil";
+                  new AlertDialog.Builder(this).setTitle("Perfis").setItems(itens, (d, w) -> {
+                      if (w < a.length()) {
+                          prefs.edit().putString("atual", itens[w]).apply();
+                          desenhar();
+                      } else novoPerfil();
+                  }).show();
+              }
+
+              void novoPerfil() {
+                  EditText campo = new EditText(this);
+                  campo.setSingleLine();
+                  new AlertDialog.Builder(this).setTitle("Nome do perfil").setView(campo)
+                      .setPositiveButton("Criar", (d, w) -> {
+                          String n = campo.getText().toString().trim();
+                          if (n.isEmpty()) return;
+                          JSONArray a = perfis();
+                          boolean existe = false;
+                          for (int i = 0; i < a.length(); i++) existe |= n.equals(a.optString(i));
+                          if (!existe) a.put(n);
+                          prefs.edit().putString("perfis", a.toString()).putString("atual", n).apply();
+                          desenhar();
+                      }).setNegativeButton("Cancelar", null).show();
+              }
+
+              static class Abertura extends View {
+                  final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  final long inicio = System.currentTimeMillis();
+                  final float[][] pontos = new float[90][3];
+                  final Path cristal = new Path();
+
+                  Abertura(Context c) {
+                      super(c);
+                      java.util.Random r = new java.util.Random();
+                      for (float[] q : pontos) { q[0] = r.nextFloat(); q[1] = r.nextFloat(); q[2] = .3f + r.nextFloat(); }
+                  }
+
+                  @Override protected void onDraw(Canvas c) {
+                      float t = (System.currentTimeMillis() - inicio) / 1000f;
+                      float w = getWidth(), h = getHeight(), x = w / 2, y = h * .4f;
+                      c.drawColor(0xFF07050D);
+                      p.setStyle(Paint.Style.FILL);
+                      for (float[] q : pontos) {
+                          float py = ((q[1] - t * q[2] * .15f) % 1f + 1f) % 1f;
+                          p.setColor(COR);
+                          p.setAlpha((int) (90 * q[2]));
+                          c.drawCircle(q[0] * w, py * h, q[2] * h * .006f, p);
+                      }
+                      p.setStyle(Paint.Style.STROKE);
+                      p.setStrokeWidth(h * .008f);
+                      for (int i = 0; i < 3; i++) {
+                          float raio = h * (.18f + i * .045f);
+                          p.setColor(COR);
+                          p.setAlpha(230 - i * 60);
+                          c.drawArc(x - raio, y - raio, x + raio, y + raio,
+                                  t * (140 + i * 60) * (i % 2 == 0 ? 1 : -1), 100 + i * 40, false, p);
+                      }
+                      float k = Math.min(1f, t / 1.2f);
+                      float e = h * .13f * (1 - (1 - k) * (1 - k)) * (1 + .04f * (float) Math.sin(t * 6));
+                      cristal.reset();
+                      cristal.moveTo(x, y - e);
+                      cristal.lineTo(x + e * .7f, y);
+                      cristal.lineTo(x, y + e);
+                      cristal.lineTo(x - e * .7f, y);
+                      cristal.close();
+                      p.setStyle(Paint.Style.FILL);
+                      p.setColor(COR);
+                      p.setShadowLayer(h * .06f, 0, 0, COR);
+                      c.drawPath(cristal, p);
+                      p.clearShadowLayer();
+                      p.setColor(0x55FFFFFF);
+                      c.drawLine(x, y - e, x, y + e, p);
+                      p.setColor(Color.WHITE);
+                      p.setTextAlign(Paint.Align.CENTER);
+                      p.setFakeBoldText(true);
+                      p.setTextSize(h * .09f);
+                      String nome = "ONYX NEXUS";
+                      int letras = Math.max(0, Math.min(nome.length(), (int) ((t - .8f) * 10)));
+                      c.drawText(nome.substring(0, letras), x, h * .76f, p);
+                      float prog = Math.min(1f, t / 3.7f);
+                      p.setColor(0x33FFFFFF);
+                      c.drawRoundRect(w * .3f, h * .85f, w * .7f, h * .865f, h, h, p);
+                      p.setColor(COR);
+                      c.drawRoundRect(w * .3f, h * .85f, w * (.3f + .4f * prog), h * .865f, h, h, p);
+                      if (t < 4f) postInvalidateOnAnimation();
+                  }
+              }
+          }
+          JAVA
+          python3 <<'PY'
+          import os, pathlib
+          cor = os.environ["COR"].lstrip("#")
+          j = pathlib.Path("android/src/org/onyx/nexus/HomeActivity.java")
+          j.write_text(j.read_text().replace("@COR@", cor))
+          m = pathlib.Path("android/AndroidManifest.xml")
+          t = m.read_text()
+          for c in ("LAUNCHER", "LEANBACK_LAUNCHER"):
+              t = t.replace(f'<category android:name="android.intent.category.{c}" />', "")
+              t = t.replace(f'<category android:name="android.intent.category.{c}"/>', "")
+          nova = """<activity android:name="org.onyx.nexus.HomeActivity" android:exported="true"
+              android:screenOrientation="sensorLandscape"
+              android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
+              android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+            <intent-filter>
+              <action android:name="android.intent.action.MAIN" />
+              <category android:name="android.intent.category.LAUNCHER" />
+              <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+          </activity>
+          """
+          if "</application>" not in t:
+              raise SystemExit("Manifest mudou: sem </application>")
+          m.write_text(t.replace("</application>", nova + "</application>"))
+          PY
+
+      - name: Compilar
+        run: bash ./gradlew assembleNormalDebug --stacktrace
+
+      - name: Enviar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-debug
+          path: android/build/**/*.apk
+          if-no-files-found: error
